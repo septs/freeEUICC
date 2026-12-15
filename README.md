@@ -53,6 +53,7 @@ The details, what it does not implement and the specifications:
 |---|---|
 | `crates/freeeuicc` | the card: `no_std` + `alloc`, no platform code; the platform (storage, random numbers, time, log) is a trait you implement |
 | `crates/freeeuicc-host` | the card on a computer: its state in a directory, the `freeeuicc` program, a C interface (`include/freeeuicc.h`) |
+| `crates/freeeuicc-wasm` | the WebAssembly module, with a JSON-RPC C ABI declared in `include/freeeuicc_wasm.h` |
 | `crates/rjcvm` | the Java Card runtime from the `rjcvm` submodule (without it, or with `FREEEUICC_NO_JAVACARD` set when building, the card runs no applets) |
 
 ## Building
@@ -63,6 +64,9 @@ cd freeEUICC
 cargo build --release
 cargo test
 ```
+
+For an introduction to the `freeeuicc-wasm` WebAssembly target and its JSON-RPC
+C ABI, see [`crates/freeeuicc-wasm/README.md`](crates/freeeuicc-wasm/README.md).
 
 ## The `freeeuicc` program
 

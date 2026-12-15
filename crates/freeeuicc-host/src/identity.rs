@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64ct::Encoding as _;
 use ecdsa::signature::hazmat::PrehashSigner;
 use freeeuicc::identity::{CertKind, IdentityError, ProvisioningField};
+use freeeuicc::platform::Platform;
 use freeeuicc::{Curve, Euicc};
 use sha1::Digest as _;
 
@@ -105,10 +106,14 @@ fn provision(card: &mut Euicc, eid: &str) -> Result<(), IssueError> {
 /// A random EID: `ein`, random digits, and the check digits (ISO/IEC 7064 MOD
 /// 97-10, GSMA SGP.29).
 fn random_eid(ein: &str) -> Result<String, IssueError> {
+    random_eid_with(ein, freeeuicc::platform::plat())
+}
+
+fn random_eid_with(ein: &str, platform: &dyn Platform) -> Result<String, IssueError> {
     let mut digits = String::from(ein);
     while digits.len() < 30 {
         let mut b = [0u8; 1];
-        getrandom::fill(&mut b).map_err(|_| IssueError::Random)?;
+        platform.random(&mut b).map_err(|_| IssueError::Random)?;
         if b[0] < 250 {
             digits.push(char::from(b'0' + b[0] % 10)); // (250: no bias)
         }
@@ -132,9 +137,18 @@ pub fn eid_valid(eid: &str) -> bool {
 /// The eUICC certificate of `public` (an uncompressed point) for `eid`, signed
 /// with the EUM key of `pki`.
 fn euicc_certificate(pki: &Pki, public: &[u8; 65], eid: &str) -> Result<Vec<u8>, IssueError> {
+    euicc_certificate_with(pki, public, eid, freeeuicc::platform::plat())
+}
+
+fn euicc_certificate_with(
+    pki: &Pki,
+    public: &[u8; 65],
+    eid: &str,
+    platform: &dyn Platform,
+) -> Result<Vec<u8>, IssueError> {
     let eum = EumCert::parse(pki.eum).ok_or(IssueError::Pki("the EUM certificate does not parse"))?;
     let mut serial = [0u8; 16];
-    getrandom::fill(&mut serial).map_err(|_| IssueError::Random)?;
+    platform.random(&mut serial).map_err(|_| IssueError::Random)?;
     serial[0] = (serial[0] & 0x7F) | 0x01; // positive, its first byte not 0
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let not_before = der::time(now.saturating_sub(86_400)); // a day back: clocks differ
@@ -406,13 +420,72 @@ mod der {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freeeuicc::platform::{Level, RandomError, StorageError};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct TestPlatform {
+        bytes: Mutex<VecDeque<u8>>,
+        fail_random: bool,
+        calls: AtomicUsize,
+    }
+
+    impl TestPlatform {
+        fn new(bytes: impl IntoIterator<Item = u8>) -> TestPlatform {
+            TestPlatform {
+                bytes: Mutex::new(bytes.into_iter().collect()),
+                fail_random: false,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn failing() -> TestPlatform {
+            TestPlatform { bytes: Mutex::new(VecDeque::new()), fail_random: true, calls: AtomicUsize::new(0) }
+        }
+    }
+
+    impl Platform for TestPlatform {
+        fn random(&self, buf: &mut [u8]) -> Result<(), RandomError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_random {
+                return Err(RandomError);
+            }
+            let mut bytes = self.bytes.lock().unwrap();
+            for byte in buf {
+                *byte = bytes.pop_front().unwrap_or_default();
+            }
+            Ok(())
+        }
+
+        fn storage_read(&self, _key: &str, _buf: &mut [u8]) -> Option<usize> {
+            None
+        }
+
+        fn storage_write(&self, _key: &str, _data: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn storage_erase(&self, _key: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn millis(&self) -> u32 {
+            0
+        }
+
+        fn log(&self, _level: Level, _args: fmt::Arguments<'_>) {}
+    }
 
     #[test]
     fn eids() {
         assert!(eid_valid("89049032123451234512345678901235")); // the SGP.26 test eUICC's
         assert_eq!(eid_complete("890490321234512345123456789012"), "89049032123451234512345678901235");
-        let eid = random_eid(SGP26_EIN).unwrap();
+        let platform = TestPlatform::new([250].into_iter().chain([0; 22]));
+        let eid = random_eid_with(SGP26_EIN, &platform).unwrap();
         assert!(eid.starts_with(SGP26_EIN) && eid_valid(&eid), "{eid}");
+        assert_eq!(platform.calls.load(Ordering::Relaxed), 23); // one rejected byte, then 22 digits
+        assert!(matches!(random_eid_with(SGP26_EIN, &TestPlatform::failing()), Err(IssueError::Random)));
         assert!(!eid_valid("89049032123451234512345678901236"));
     }
 
@@ -434,6 +507,26 @@ mod tests {
             eum_key(pki.eum_key_pem).unwrap();
         }
         assert_eq!(hex(&EumCert::parse(PKIS[0].eum).unwrap().key_id), "DD3DA24D350C1CC5D0AF0965F40EC34C5EE409F1");
+    }
+
+    #[test]
+    fn certificate_serial_randomness() {
+        let platform = TestPlatform::new([0xFF; 16]);
+        let cert = euicc_certificate_with(&PKIS[0], &[4; 65], SGP26_EIN, &platform).unwrap();
+        assert_eq!(platform.calls.load(Ordering::Relaxed), 1);
+        let (certificate, _) = der::read(&cert).unwrap();
+        let (tbs, _) = der::read(certificate.1).unwrap();
+        let (_, fields) = der::read(tbs.1).unwrap(); // version
+        let (serial, _) = der::read(fields).unwrap();
+        assert_eq!(serial.0, 0x02);
+        let mut expected = [0xFF; 16];
+        expected[0] = 0x7F;
+        assert_eq!(serial.1, expected);
+
+        assert!(matches!(
+            euicc_certificate_with(&PKIS[0], &[4; 65], SGP26_EIN, &TestPlatform::failing()),
+            Err(IssueError::Random)
+        ));
     }
 
     fn hex(b: &[u8]) -> String {

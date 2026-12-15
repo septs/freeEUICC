@@ -1,0 +1,7 @@
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "--cfg", "getrandom_backend=\"custom\"",
+    "-C", "link-arg=--initial-memory=524288",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=stack-size=4096",
+]
